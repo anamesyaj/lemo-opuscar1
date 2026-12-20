@@ -1,0 +1,122 @@
+# EP01: 24/7 Convenience Stores (1080x1920 @ 30fps, 6036 frames = 201.19s)
+# 20 parallel chunk jobs (302 frames each, 2 local workers per runner) -> stitch job:
+#   - verifies all 6036 JPEGs
+#   - uploads ep01-all-frames.tar and ep01-captioned-video.mp4 artifacts
+#   - also pushes <40MB split parts of ep01-captioned-video.mp4 to orphan branch
+#     ep01-convenience-out as a github.com-only download fallback.
+name: ep01-convenience-render
+
+on:
+  push:
+    branches: [ep01-convenience-render]
+    paths:
+      - 'films/ep01-convenience-stores/**'
+      - '.github/workflows/ep01-convenience.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ep01-convenience-render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: films/ep01-convenience-stores
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: install fonts and playwright chromium
+        run: |
+          dpkg -s fonts-liberation fonts-dejavu-core >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-liberation fonts-dejavu-core)
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: render chunk
+        run: |
+          A=$(( ${{ matrix.chunk }} * 302 ))
+          B=$(( A + 301 ))
+          if [ "$B" -gt 6035 ]; then B=6035; fi
+          MID=$(( (A + B) / 2 ))
+          echo "Chunk ${{ matrix.chunk }}: $A..$MID and $((MID+1))..$B"
+          node render.mjs frames "${A}-${MID}" &
+          P1=$!
+          if [ "$((MID+1))" -le "$B" ]; then
+            node render.mjs frames "$((MID+1))-${B}" &
+            P2=$!
+            wait $P1
+            wait $P2
+          else
+            wait $P1
+          fi
+          EXPECTED=$(( B - A + 1 ))
+          ACTUAL=$(ls frames/f*.jpg | wc -l)
+          echo "Rendered $ACTUAL / $EXPECTED frames"
+          test "$ACTUAL" -eq "$EXPECTED"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ep01-chunk-${{ matrix.chunk }}
+          path: films/ep01-convenience-stores/frames/
+          retention-days: 1
+
+  stitch:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ep01-chunk-*
+          path: art
+      - name: install ffmpeg and fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-liberation fonts-dejavu-core
+      - name: verify frames, tar, and encode captioned video
+        run: |
+          mkdir -p frames
+          cp art/*/f*.jpg frames/
+          python3 -c '
+          import os
+          missing = [f for f in range(6036) if not os.path.isfile(f"frames/f{f:04d}.jpg") or os.path.getsize(f"frames/f{f:04d}.jpg") <= 1000]
+          print(f"Verified 6036 frames; missing_or_tiny={len(missing)} sample={missing[:10]}")
+          assert not missing, f"Missing or tiny frames: {missing[:20]}"
+          '
+          tar -cf ep01-all-frames.tar -C frames .
+          ffmpeg -v error -y -framerate 30 -i frames/f%04d.jpg \
+            -vf "ass=films/ep01-convenience-stores/captions.ass" \
+            -c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p -movflags +faststart \
+            ep01-captioned-video.mp4
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=width,height,r_frame_rate,nb_frames -of compact ep01-captioned-video.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ep01-all-frames
+          path: ep01-all-frames.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ep01-captioned-video
+          path: ep01-captioned-video.mp4
+          retention-days: 2
+      - name: push split captioned video to orphan branch ep01-convenience-out
+        run: |
+          mkdir -p /tmp/ep01parts
+          split -b 40M ep01-captioned-video.mp4 /tmp/ep01parts/part_
+          ls -lh /tmp/ep01parts/
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ep01-convenience-out
+          git rm -rf .
+          mv /tmp/ep01parts/part_* .
+          git add part_*
+          git commit -m "ep01 captioned video stream [skip ci]"
+          git push -f origin ep01-convenience-out
